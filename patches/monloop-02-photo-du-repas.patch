@@ -1,0 +1,310 @@
+diff --git a/Loop/Loop/Views/CarbEntryView.swift b/Loop/Loop/Views/CarbEntryView.swift
+index 5831836fd..1132a804b 100644
+--- a/Loop/Loop/Views/CarbEntryView.swift
++++ b/Loop/Loop/Views/CarbEntryView.swift
+@@ -6,7 +6,9 @@
+ //  Copyright © 2023 LoopKit Authors. All rights reserved.
+ //
+ 
++import Security
+ import SwiftUI
++import UIKit
+ import LoopKit
+ import LoopKitUI
+ import HealthKit
+@@ -21,6 +23,7 @@ struct CarbEntryView: View, HorizontalSizeClassOverride {
+     
+     @State private var showHowAbsorptionTimeWorks = false
+     @State private var showAddFavoriteFood = false
++    @State private var showMealPhoto = false
+     
+     private let isNewEntry: Bool
+ 
+@@ -70,6 +73,10 @@ struct CarbEntryView: View, HorizontalSizeClassOverride {
+ 
+                 mainCard
+                     .padding(.top, 8)
++
++                if isNewEntry {
++                    mealPhotoButton
++                }
+                 
+                 continueActionButton
+                 
+@@ -93,6 +100,23 @@ struct CarbEntryView: View, HorizontalSizeClassOverride {
+         .sheet(isPresented: $showHowAbsorptionTimeWorks) {
+             HowAbsorptionTimeWorksView()
+         }
++        .sheet(isPresented: $showMealPhoto) {
++            MealPhotoEstimateView { grams in
++                // MonLoop : la suggestion remplit seulement le champ, l'utilisateur la vérifie et continue lui-même.
++                viewModel.carbsQuantity = grams
++                expandedRow = .amountConsumed
++            }
++        }
++    }
++
++    private var mealPhotoButton: some View {
++        Button(action: { showMealPhoto = true }) {
++            Label("Estimer avec une photo du repas", systemImage: "camera")
++                .frame(maxWidth: .infinity)
++        }
++        .buttonStyle(.bordered)
++        .padding(.horizontal)
++        .padding(.top, 8)
+     }
+     
+     private var mainCard: some View {
+@@ -317,3 +341,252 @@ extension CarbEntryView {
+         case amountConsumed, time, foodType, absorptionTime, favoriteFoodSelection
+     }
+ }
++
++
++// MARK: - MonLoop : photo du repas
++//
++// La photo est envoyée à l'API Claude d'Anthropic avec la clé de l'utilisateur (gardée dans le trousseau).
++// Le résultat est une suggestion avec une marge : rien n'est enregistré ni envoyé à la pompe sans
++// que l'utilisateur corrige au besoin et confirme dans l'écran habituel.
++
++struct MealPhotoEstimate: Decodable {
++    struct Item: Decodable {
++        let name: String
++        let portion: String
++        let carbs_g: Double
++    }
++    let items: [Item]
++    let total_carbs_g: Double
++    let low_g: Double
++    let high_g: Double
++    let confidence: String
++    let notes: String
++
++    /// Refuse une réponse incohérente plutôt que d'afficher un chiffre douteux.
++    var isConsistent: Bool {
++        let values = [total_carbs_g, low_g, high_g] + items.map(\.carbs_g)
++        guard values.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 400 }) else { return false }
++        return low_g <= total_carbs_g && total_carbs_g <= high_g
++    }
++}
++
++enum MealPhotoKeychain {
++    private static let service = "monloop.mealphoto"
++    private static let account = "anthropic-api-key"
++
++    static func read() -> String? {
++        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
++                                    kSecAttrService as String: service,
++                                    kSecAttrAccount as String: account,
++                                    kSecReturnData as String: true,
++                                    kSecMatchLimit as String: kSecMatchLimitOne]
++        var result: AnyObject?
++        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
++              let data = result as? Data else { return nil }
++        return String(data: data, encoding: .utf8)
++    }
++
++    static func save(_ key: String) {
++        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
++                                   kSecAttrService as String: service,
++                                   kSecAttrAccount as String: account]
++        SecItemDelete(base as CFDictionary)
++        var item = base
++        item[kSecValueData as String] = Data(key.utf8)
++        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
++        SecItemAdd(item as CFDictionary, nil)
++    }
++}
++
++enum MealPhotoError: LocalizedError {
++    case badImage, http(Int), refused, unreadable
++    var errorDescription: String? {
++        switch self {
++        case .badImage: return "La photo n'a pas pu être préparée."
++        case .http(let code): return "Le service a répondu avec l'erreur \(code). Vérifie ta clé et ta connexion."
++        case .refused: return "Le service a refusé d'analyser cette photo."
++        case .unreadable: return "L'estimation reçue n'est pas fiable. Entre les glucides toi-même."
++        }
++    }
++}
++
++enum MealPhotoEstimator {
++    static let model = "claude-opus-5-5"
++
++    static func estimate(image: UIImage, apiKey: String) async throws -> MealPhotoEstimate {
++        guard let jpeg = resized(image, maxSide: 1568).jpegData(compressionQuality: 0.7) else { throw MealPhotoError.badImage }
++        let schema: [String: Any] = [
++            "type": "object",
++            "properties": [
++                "items": ["type": "array", "items": [
++                    "type": "object",
++                    "properties": ["name": ["type": "string"], "portion": ["type": "string"], "carbs_g": ["type": "number"]],
++                    "required": ["name", "portion", "carbs_g"], "additionalProperties": false]],
++                "total_carbs_g": ["type": "number"],
++                "low_g": ["type": "number"],
++                "high_g": ["type": "number"],
++                "confidence": ["type": "string", "enum": ["faible", "moyenne", "élevée"]],
++                "notes": ["type": "string"]
++            ],
++            "required": ["items", "total_carbs_g", "low_g", "high_g", "confidence", "notes"],
++            "additionalProperties": false
++        ]
++        let prompt = """
++        Estime les glucides (en grammes) du repas sur la photo. Nomme chaque aliment visible avec sa portion estimée \
++        et ses glucides. Donne un total, puis une fourchette basse et haute réaliste qui reflète l'incertitude de la photo \
++        (portion, ingrédients cachés, sauces). Si un aliment est incertain, élargis la fourchette et dis-le dans les notes. \
++        Réponds en français. Ne donne aucun conseil d'insuline ni de dose.
++        """
++        let body: [String: Any] = [
++            "model": model,
++            "max_tokens": 16000,
++            "fallbacks": "default",
++            "output_config": ["effort": "medium", "format": ["type": "json_schema", "schema": schema]],
++            "messages": [["role": "user", "content": [
++                ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()]],
++                ["type": "text", "text": prompt]
++            ]]]
++        ]
++        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
++        request.httpMethod = "POST"
++        request.timeoutInterval = 120
++        request.setValue("application/json", forHTTPHeaderField: "content-type")
++        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
++        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
++        request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
++        request.httpBody = try JSONSerialization.data(withJSONObject: body)
++
++        let (data, response) = try await URLSession.shared.data(for: request)
++        if let http = response as? HTTPURLResponse, http.statusCode != 200 { throw MealPhotoError.http(http.statusCode) }
++        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw MealPhotoError.unreadable }
++        if (json["stop_reason"] as? String) == "refusal" { throw MealPhotoError.refused }
++        guard (json["stop_reason"] as? String) == "end_turn",
++              let content = json["content"] as? [[String: Any]],
++              let text = content.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String,
++              let estimate = try? JSONDecoder().decode(MealPhotoEstimate.self, from: Data(text.utf8)),
++              estimate.isConsistent else { throw MealPhotoError.unreadable }
++        return estimate
++    }
++
++    private static func resized(_ image: UIImage, maxSide: CGFloat) -> UIImage {
++        let side = max(image.size.width, image.size.height)
++        guard side > maxSide else { return image }
++        let scale = maxSide / side
++        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
++        return UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
++    }
++}
++
++private struct MealPhotoPicker: UIViewControllerRepresentable {
++    let source: UIImagePickerController.SourceType
++    let onPick: (UIImage?) -> Void
++
++    func makeUIViewController(context: Context) -> UIImagePickerController {
++        let picker = UIImagePickerController()
++        picker.sourceType = source
++        picker.delegate = context.coordinator
++        return picker
++    }
++    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
++    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
++
++    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
++        let onPick: (UIImage?) -> Void
++        init(onPick: @escaping (UIImage?) -> Void) { self.onPick = onPick }
++        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
++            onPick(info[.originalImage] as? UIImage)
++        }
++        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { onPick(nil) }
++    }
++}
++
++struct MealPhotoEstimateView: View {
++    @Environment(\.presentationMode) private var presentationMode
++    let onUse: (Double) -> Void
++
++    @State private var apiKey = MealPhotoKeychain.read() ?? ""
++    @State private var pickerSource: UIImagePickerController.SourceType?
++    @State private var image: UIImage?
++    @State private var estimate: MealPhotoEstimate?
++    @State private var errorText: String?
++    @State private var isWorking = false
++
++    var body: some View {
++        NavigationView {
++            Form {
++                if MealPhotoKeychain.read() == nil {
++                    Section(header: Text("Clé API Anthropic"), footer: Text("Gardée seulement dans le trousseau de cet iPhone. Chaque photo est envoyée à Anthropic pour l'analyse, avec un petit coût.")) {
++                        SecureField("sk-ant-…", text: $apiKey)
++                        Button("Enregistrer la clé") { MealPhotoKeychain.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)) }
++                            .disabled(apiKey.isEmpty)
++                    }
++                }
++                Section {
++                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
++                        Button("Prendre une photo") { pickerSource = .camera }
++                    }
++                    Button("Choisir dans Photos") { pickerSource = .photoLibrary }
++                    if let image {
++                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 220)
++                    }
++                    if isWorking { ProgressView("Analyse en cours…") }
++                    if let errorText { Text(errorText).foregroundColor(.red) }
++                }
++                if let estimate {
++                    Section(header: Text("Suggestion à vérifier"), footer: Text("Une photo peut se tromper beaucoup (portion, sauces, ingrédients cachés). Corrige le chiffre au besoin avant de continuer.")) {
++                        ForEach(Array(estimate.items.enumerated()), id: \.offset) { _, item in
++                            HStack {
++                                VStack(alignment: .leading) {
++                                    Text(item.name)
++                                    Text(item.portion).font(.caption).foregroundColor(.secondary)
++                                }
++                                Spacer()
++                                Text("\(Int(item.carbs_g.rounded())) g")
++                            }
++                        }
++                        Text("Total : \(Int(estimate.total_carbs_g.rounded())) g (entre \(Int(estimate.low_g.rounded())) et \(Int(estimate.high_g.rounded())) g)")
++                            .font(.headline)
++                        Text("Confiance : \(estimate.confidence)").foregroundColor(.secondary)
++                        if !estimate.notes.isEmpty { Text(estimate.notes).font(.footnote) }
++                        Button("Utiliser \(Int(estimate.total_carbs_g.rounded())) g et vérifier") {
++                            onUse(estimate.total_carbs_g.rounded())
++                            presentationMode.wrappedValue.dismiss()
++                        }
++                    }
++                }
++            }
++            .navigationBarTitle("Photo du repas", displayMode: .inline)
++            .navigationBarItems(leading: Button("Annuler") { presentationMode.wrappedValue.dismiss() })
++            .sheet(item: Binding(get: { pickerSource.map(PickerChoice.init) }, set: { pickerSource = $0?.source })) { choice in
++                MealPhotoPicker(source: choice.source) { picked in
++                    pickerSource = nil
++                    if let picked { analyze(picked) }
++                }
++            }
++        }
++    }
++
++    private struct PickerChoice: Identifiable {
++        let source: UIImagePickerController.SourceType
++        var id: Int { source.rawValue }
++    }
++
++    private func analyze(_ picked: UIImage) {
++        image = picked
++        estimate = nil
++        errorText = nil
++        guard let key = MealPhotoKeychain.read(), !key.isEmpty else {
++            errorText = "Enregistre d'abord ta clé API."
++            return
++        }
++        isWorking = true
++        Task { @MainActor in
++            defer { isWorking = false }
++            do {
++                estimate = try await MealPhotoEstimator.estimate(image: picked, apiKey: key)
++            } catch {
++                errorText = error.localizedDescription
++            }
++        }
++    }
++}
