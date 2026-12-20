@@ -1,0 +1,45 @@
+diff --git a/Loop/Loop/Extensions/UserDefaults+Loop.swift b/Loop/Loop/Extensions/UserDefaults+Loop.swift
+index 4894dcc..2b0513f 100644
+--- a/Loop/Loop/Extensions/UserDefaults+Loop.swift
++++ b/Loop/Loop/Extensions/UserDefaults+Loop.swift
+@@ -6,6 +6,7 @@
+ //
+ 
+ import Foundation
++import HealthKit
+ import LoopKit
+ 
+ 
+@@ -91,11 +92,31 @@ extension UserDefaults {
+         }
+     }
+     
++    /// MonLoop : aliments par défaut. Valeurs typiques d'étiquettes, à vérifier et modifier selon les portions réelles.
++    static let defaultFavoriteFoods: [StoredFavoriteFood] = {
++        let medium: TimeInterval = 3 * 60 * 60
++        let foods: [(id: String, name: String, grams: Double, emoji: String)] = [
++            ("monloop.default.pomme", "Pomme moyenne", 25, "🍎"),
++            ("monloop.default.orange", "Orange moyenne", 15, "🍊"),
++            ("monloop.default.banane", "Banane moyenne", 27, "🍌"),
++            ("monloop.default.pain", "Tranche de pain", 15, "🍞"),
++            ("monloop.default.sandwich", "Sandwich", 40, "🥪"),
++            ("monloop.default.pizza", "Pointe de pizza", 36, "🍕"),
++            ("monloop.default.lait", "Verre de lait 250 ml", 12, "🥛"),
++            ("monloop.default.lunch", "Lunch d'école (sandwich + pomme)", 65, "🎒"),
++        ]
++        return foods.map {
++            StoredFavoriteFood(id: $0.id, name: $0.name, carbsQuantity: HKQuantity(unit: .gram(), doubleValue: $0.grams), foodType: $0.emoji, absorptionTime: medium)
++        }
++    }()
++
+     var favoriteFoods: [StoredFavoriteFood] {
+         get {
+             let decoder = JSONDecoder()
+             guard let data = object(forKey: Key.favoriteFoods.rawValue) as? Data else {
+-                return []
++                // MonLoop : bibliothèque de départ tant que l'utilisateur n'a rien enregistré.
++                // Une liste vidée par l'utilisateur est enregistrée et n'est pas remplie de nouveau.
++                return UserDefaults.defaultFavoriteFoods
+             }
+             return (try? decoder.decode([StoredFavoriteFood].self, from: data)) ?? []
+         }
