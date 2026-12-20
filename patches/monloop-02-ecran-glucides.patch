@@ -43,7 +43,7 @@ index 37dedee32..af3bfa189 100644
      func restoreUserActivityState(_ activity: NSUserActivity) {
          if let entry = activity.newCarbEntry {
 diff --git a/Loop/Loop/Views/CarbEntryView.swift b/Loop/Loop/Views/CarbEntryView.swift
-index 5831836fd..4ce813a93 100644
+index 5831836fd..dc5fa00ec 100644
 --- a/Loop/Loop/Views/CarbEntryView.swift
 +++ b/Loop/Loop/Views/CarbEntryView.swift
 @@ -6,7 +6,9 @@
@@ -284,7 +284,7 @@ index 5831836fd..4ce813a93 100644
      private func favoritedFoodTextFromIndex(_ index: Int) -> String {
          if index == -1 {
              return String(localized: "None", comment: "Indicates no favorite food is selected")
-@@ -317,3 +445,416 @@ extension CarbEntryView {
+@@ -317,3 +445,485 @@ extension CarbEntryView {
          case amountConsumed, time, foodType, absorptionTime, favoriteFoodSelection
      }
  }
@@ -333,15 +333,28 @@ index 5831836fd..4ce813a93 100644
 +        return String(data: data, encoding: .utf8)
 +    }
 +
-+    static func save(_ key: String) {
-+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-+                                   kSecAttrService as String: service,
-+                                   kSecAttrAccount as String: account]
++    private static var base: [String: Any] {
++        [kSecClass as String: kSecClassGenericPassword,
++         kSecAttrService as String: service,
++         kSecAttrAccount as String: account]
++    }
++
++    /// Enregistre la clé. Retourne true seulement si le trousseau l'a acceptée.
++    @discardableResult
++    static func save(_ key: String) -> Bool {
++        guard !key.isEmpty else { return false }
 +        SecItemDelete(base as CFDictionary)
 +        var item = base
 +        item[kSecValueData as String] = Data(key.utf8)
 +        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-+        SecItemAdd(item as CFDictionary, nil)
++        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
++    }
++
++    /// Supprime la clé. Retourne true si elle n'est plus dans le trousseau.
++    @discardableResult
++    static func delete() -> Bool {
++        let status = SecItemDelete(base as CFDictionary)
++        return status == errSecSuccess || status == errSecItemNotFound
 +    }
 +}
 +
@@ -451,7 +464,11 @@ index 5831836fd..4ce813a93 100644
 +    @Environment(\.presentationMode) private var presentationMode
 +    let onUse: (Double) -> Void
 +
-+    @State private var apiKey = MealPhotoKeychain.read() ?? ""
++    @State private var apiKey = ""
++    @State private var hasKey = MealPhotoKeychain.read() != nil
++    @State private var editingKey = false
++    @State private var keyMessage: String?
++    @State private var keyMessageIsError = false
 +    @State private var pickerSource: UIImagePickerController.SourceType?
 +    @State private var image: UIImage?
 +    @State private var estimate: MealPhotoEstimate?
@@ -461,11 +478,34 @@ index 5831836fd..4ce813a93 100644
 +    var body: some View {
 +        NavigationView {
 +            Form {
-+                if MealPhotoKeychain.read() == nil {
-+                    Section(header: Text("Clé API Anthropic"), footer: Text("Gardée seulement dans le trousseau de cet iPhone. Chaque photo est envoyée à Anthropic pour l'analyse, avec un petit coût.")) {
++                Section(header: Text("Clé API Anthropic"), footer: Text("Gardée seulement dans le trousseau de cet iPhone. Chaque photo est envoyée à Anthropic pour l'analyse, avec un petit coût.")) {
++                    if hasKey && !editingKey {
++                        Label("Clé enregistrée", systemImage: "checkmark.circle.fill")
++                            .foregroundColor(.green)
++                        Button("Changer la clé") {
++                            apiKey = ""
++                            keyMessage = nil
++                            editingKey = true
++                        }
++                        Button("Supprimer la clé", role: .destructive) { deleteKey() }
++                    } else {
 +                        SecureField("sk-ant-…", text: $apiKey)
-+                        Button("Enregistrer la clé") { MealPhotoKeychain.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)) }
-+                            .disabled(apiKey.isEmpty)
++                            .textInputAutocapitalization(.never)
++                            .autocorrectionDisabled()
++                        Button("Enregistrer la clé") { saveKey() }
++                            .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++                        if editingKey {
++                            Button("Annuler") {
++                                apiKey = ""
++                                keyMessage = nil
++                                editingKey = false
++                            }
++                        }
++                    }
++                    if let keyMessage {
++                        Text(keyMessage)
++                            .font(.footnote)
++                            .foregroundColor(keyMessageIsError ? .red : .green)
 +                    }
 +                }
 +                Section {
@@ -516,6 +556,35 @@ index 5831836fd..4ce813a93 100644
 +    private struct PickerChoice: Identifiable {
 +        let source: UIImagePickerController.SourceType
 +        var id: Int { source.rawValue }
++    }
++
++    private func saveKey() {
++        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
++        // La clé n'est jamais affichée ni écrite dans un journal.
++        if MealPhotoKeychain.save(trimmed) {
++            apiKey = ""
++            hasKey = true
++            editingKey = false
++            keyMessageIsError = false
++            keyMessage = "Clé enregistrée dans le trousseau."
++            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
++        } else {
++            keyMessageIsError = true
++            keyMessage = "La clé n'a pas pu être enregistrée. Réessaie."
++        }
++    }
++
++    private func deleteKey() {
++        if MealPhotoKeychain.delete() {
++            hasKey = false
++            editingKey = false
++            apiKey = ""
++            keyMessageIsError = false
++            keyMessage = "Clé supprimée."
++        } else {
++            keyMessageIsError = true
++            keyMessage = "La clé n'a pas pu être supprimée."
++        }
 +    }
 +
 +    private func analyze(_ picked: UIImage) {
