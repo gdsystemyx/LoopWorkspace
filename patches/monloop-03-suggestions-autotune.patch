@@ -1,0 +1,533 @@
+diff --git a/Loop/Loop/View Controllers/StatusTableViewController.swift b/Loop/Loop/View Controllers/StatusTableViewController.swift
+index c59acb5aa..de09f7658 100644
+--- a/Loop/Loop/View Controllers/StatusTableViewController.swift	
++++ b/Loop/Loop/View Controllers/StatusTableViewController.swift	
+@@ -1679,6 +1679,29 @@ final class StatusTableViewController: LoopChartsTableViewController {
+                                           isOnboardingComplete: onboardingManager.isComplete,
+                                           therapySettingsViewModelDelegate: deviceManager,
+                                           delegate: self)
++        // MonLoop : historique local lu pour les suggestions Autotune (lecture seule).
++        MonLoopAutotuneSource.load = { [weak self] in
++            guard let self else { throw MonLoopAutotuneError.unavailable }
++            let now = Date()
++            let start = Calendar.current.startOfDay(for: now).addingTimeInterval(-8 * 24 * 3600)
++            let glucose = try await self.deviceManager.glucoseStore.getGlucoseSamples(start: start, end: now)
++            let carbs = try await self.deviceManager.carbStore.getCarbEntries(start: start, end: now)
++            let doseStore = self.deviceManager.doseStore
++            let doses: [DoseEntry] = try await withCheckedThrowingContinuation { continuation in
++                doseStore.getNormalizedDoseEntries(start: start, end: now) { result in
++                    switch result {
++                    case .success(let entries): continuation.resume(returning: entries)
++                    case .failure(let error): continuation.resume(throwing: error)
++                    }
++                }
++            }
++            return MonLoopAutotuneInput(
++                glucose: glucose.map { (date: $0.startDate, mgdl: $0.quantity.doubleValue(for: .milligramsPerDeciliter)) },
++                doses: doses,
++                carbs: carbs.map { (date: $0.startDate, grams: $0.quantity.doubleValue(for: .gram())) },
++                settings: self.deviceManager.loopManager.therapySettings,
++                now: now)
++        }
+         let hostingController = DismissibleHostingController(
+             rootView: SettingsView(viewModel: viewModel, localizedAppNameAndVersion: supportManager.localizedAppNameAndVersion)
+                 .environmentObject(deviceManager.displayGlucosePreference)
+diff --git a/Loop/Loop/Views/SettingsView.swift b/Loop/Loop/Views/SettingsView.swift
+index 9f9e3aa06..5ded9e63c 100644
+--- a/Loop/Loop/Views/SettingsView.swift
++++ b/Loop/Loop/Views/SettingsView.swift
+@@ -279,6 +279,11 @@ extension SettingsView {
+                             descriptiveText: NSLocalizedString("Diabetes Treatment", comment: "Descriptive text for Therapy Settings"))
+             }
+ 
++            // MonLoop : suggestions Autotune en lecture seule, jamais appliquées.
++            NavigationLink(destination: MonLoopAutotuneView()) {
++                Label("Suggestions Autotune (à revoir)", systemImage: "chart.line.uptrend.xyaxis")
++            }
++
+             ForEach(pluginMenuItems.filter {$0.section == .configuration}) { item in
+                 item.view
+             }
+@@ -698,3 +703,482 @@ public struct SettingsView_Previews: PreviewProvider {
+         }
+     }
+ }
++
++
++// MARK: - MonLoop : suggestions Autotune (lecture seule)
++//
++// Portage d'Autotune, OpenAPS oref0 (licence MIT) : lib/autotune-prep/categorize.js,
++// lib/autotune/index.js, lib/iob/calculate.js (courbe exponentielle) et lib/percentile.js.
++// Même portage que la page Tendances du dépôt diabete. Calculs internes en mg/dL.
++// Écarts assumés : lectures ramenées à une grille de 5 minutes, réglages lus heure par heure,
++// sensibilité et ratio ramenés à leur moyenne sur 24 h (Autotune ne calcule qu'une valeur),
++// pas d'ajustement de la durée d'action ni du pic.
++// Rien ici n'écrit dans les réglages ni n'envoie quoi que ce soit à la pompe.
++
++enum MonLoopAutotuneSource {
++    /// Fourni par l'écran principal : lit l'historique local de Loop. Lecture seulement.
++    @MainActor static var load: (@MainActor () async throws -> MonLoopAutotuneInput)?
++}
++
++enum MonLoopAutotuneError: LocalizedError {
++    case unavailable
++    var errorDescription: String? { "Les données de Loop ne sont pas disponibles." }
++}
++
++struct MonLoopAutotuneInput {
++    var glucose: [(date: Date, mgdl: Double)]
++    var doses: [DoseEntry]
++    var carbs: [(date: Date, grams: Double)]
++    var settings: TherapySettings
++    var now: Date
++}
++
++struct MonLoopPumpProfile {
++    var basal: [Double]   // 24 valeurs, U/h
++    var isf: Double       // mg/dL par unité
++    var cr: Double        // g par unité
++    var dia: Double       // heures
++    var peak: Double      // minutes
++}
++
++struct MonLoopAutotuneResult {
++    enum Status { case ok, insufficient, missingSettings }
++    var status: Status
++    var usedDays = 0
++    var excludedDays = 0
++    var analyzedDays = 0
++    var pump: MonLoopPumpProfile?
++    var tuned: MonLoopPumpProfile?
++    var isfUnit: HKUnit = .milligramsPerDeciliter
++    var isfVaries = false
++    var crVaries = false
++}
++
++enum MonLoopAutotune {
++    static let step: TimeInterval = 300
++    static let maxRatio = 1.2
++    static let minRatio = 0.7
++    static let minimumDays = 5
++
++    struct GlucosePoint { let t: Date; let bg: Double }
++    struct NetDose { let t: Date; let u: Double }
++    struct Carb { let t: Date; let g: Double }
++    struct Datum {
++        let t: Date; let bg: Double; let avgDelta: Double; let bgi: Double; let deviation: Double
++        var mealAbsorption: String? = nil
++        var mealCarbs: Double = 0
++    }
++    struct CRDatum {
++        let initialIOB: Double; let initialBG: Double; let start: Date
++        let endIOB: Double; let endBG: Double; let end: Date; let carbs: Double
++        var insulin: Double = 0
++    }
++    struct Prep { var crData: [CRDatum] = []; var csf: [Datum] = []; var isf: [Datum] = []; var basal: [Datum] = [] }
++
++    static func rnd(_ x: Double, _ n: Double) -> Double { (x * n).rounded() / n }
++
++    static func curve(minutes m: Double, dia: Double, peak: Double) -> (act: Double, iob: Double) {
++        let end = dia * 60
++        if m <= 0 { return (0, 1) }
++        if m >= end { return (0, 0) }
++        let tau = peak * (1 - peak / end) / (1 - 2 * peak / end)
++        let a = 2 * tau / end
++        let S = 1 / (1 - a + (1 + a) * exp(-end / tau))
++        let act = S / (tau * tau) * m * (1 - m / end) * exp(-m / tau)
++        let iob = 1 - S * (1 - a) * ((m * m / (tau * end * (1 - a)) - m / tau - 1) * exp(-m / tau) + 1)
++        return (act, iob)
++    }
++
++    static func insulin(_ doses: [NetDose], at t: Date, pump: MonLoopPumpProfile) -> (iob: Double, act: Double) {
++        var iob = 0.0, act = 0.0
++        for d in doses where d.t < t && t.timeIntervalSince(d.t) <= pump.dia * 3600 {
++            let c = curve(minutes: t.timeIntervalSince(d.t) / 60, dia: pump.dia, peak: pump.peak)
++            iob += d.u * c.iob
++            act += d.u * c.act
++        }
++        return (iob, act)
++    }
++
++    static func percentile(_ a: [Double], _ p: Double) -> Double {
++        guard !a.isEmpty else { return 0 }
++        if p <= 0 { return a[0] }
++        if p >= 1 { return a[a.count - 1] }
++        let i = Double(a.count) * p, lo = Int(i), w = i - Double(lo)
++        return lo + 1 >= a.count ? a[lo] : a[lo] * (1 - w) + a[lo + 1] * w
++    }
++
++    static func categorize(glucose g: [GlucosePoint], doses: [NetDose], carbs: [Carb],
++                           pump: MonLoopPumpProfile, prev: MonLoopPumpProfile, hour: (Date) -> Int) -> Prep {
++        guard g.count >= 6 else { return Prep() }
++        let meals = carbs.sorted { $0.t < $1.t }
++        let sens = prev.isf
++        var csfG: [Datum] = [], isfG: [Datum] = [], basalG: [Datum] = [], uamG: [Datum] = [], crData: [CRDatum] = []
++        var m = 0, calculatingCR = false, absorbing = false, uam = false
++        var mealCOB = 0.0, mealCarbs = 0.0, crCarbs = 0.0, type = ""
++        var crStart: (iob: Double, bg: Double, t: Date)?
++        while m < meals.count && meals[m].t < g[0].t { m += 1 }
++        for k in 4...(g.count - 2) {
++            let p = g[k], last = k == g.count - 2
++            var myCarbs = 0.0
++            if m < meals.count && meals[m].t < p.t {
++                if meals[m].g >= 1 { mealCOB += meals[m].g; mealCarbs += meals[m].g; myCarbs = meals[m].g }
++                m += 1
++            }
++            if p.t.timeIntervalSince(g[k - 4].t) != 4 * step || p.t.timeIntervalSince(g[k - 1].t) != step { continue }
++            if p.bg < 40 || g[k - 4].bg < 40 { continue }
++            let avgDelta = rnd((p.bg - g[k - 4].bg) / 4, 100)
++            let currentBasal = prev.basal[hour(p.t)]
++            let basalBGI = rnd(currentBasal * sens / 60 * 5, 100)
++            let ins = insulin(doses, at: p.t, pump: pump)
++            let bgi = rnd(-ins.act * sens * 5, 100)
++            var deviation = avgDelta - bgi
++            if p.bg < 80 && deviation > 0 { deviation = 0 }
++            deviation = rnd(deviation, 100)
++            var d = Datum(t: p.t, bg: p.bg, avgDelta: avgDelta, bgi: bgi, deviation: deviation)
++            if mealCOB > 0 {
++                let ci = max(deviation, 8)
++                mealCOB = max(0, mealCOB - ci * prev.cr / sens)
++            }
++            if mealCOB > 0 || calculatingCR {
++                crCarbs += myCarbs
++                if !calculatingCR { crStart = (ins.iob, p.bg, p.t) }
++                if (mealCOB > 0 && !last) || (ins.iob > currentBasal / 2 && !last) {
++                    calculatingCR = true
++                } else {
++                    if let s = crStart, !(p.t.timeIntervalSince(s.t) < 3600 || (last && mealCOB > 0)) {
++                        crData.append(CRDatum(initialIOB: s.iob, initialBG: s.bg, start: s.t,
++                                              endIOB: ins.iob, endBG: p.bg, end: p.t, carbs: crCarbs))
++                    }
++                    crCarbs = 0
++                    calculatingCR = false
++                }
++            }
++            if mealCOB > 0 || absorbing || mealCarbs > 0 {
++                absorbing = ins.iob < currentBasal / 2 ? false : deviation > 0
++                if !absorbing && mealCOB == 0 { mealCarbs = 0 }
++                if type != "csf" { d.mealAbsorption = "start" }
++                type = "csf"
++                d.mealCarbs = mealCarbs
++                csfG.append(d)
++            } else {
++                if type == "csf", !csfG.isEmpty { csfG[csfG.count - 1].mealAbsorption = "end" }
++                if ins.iob > 2 * currentBasal || deviation > 6 || uam {
++                    uam = deviation > 0
++                    type = "uam"
++                    uamG.append(d)
++                } else if basalBGI > -4 * bgi || (avgDelta > 0 && avgDelta > -2 * bgi) {
++                    type = "basal"
++                    basalG.append(d)
++                } else {
++                    type = "ISF"
++                    isfG.append(d)
++                }
++            }
++        }
++        for i in crData.indices {
++            let c = crData[i]
++            crData[i].insulin = rnd(doses.filter { $0.t > c.start && $0.t <= c.end }.reduce(0) { $0 + $1.u }, 1000)
++        }
++        var basalData = basalG, isfData = isfG, csfData = csfG
++        if csfData.count > 12 {
++            basalData += uamG
++        } else {
++            if 2 * basalData.count < uamG.count {
++                basalData = Array((basalData + uamG).sorted { $0.deviation < $1.deviation }.prefix((basalData.count + uamG.count) / 2))
++            }
++            if 2 * isfData.count < uamG.count && isfData.count < 10 {
++                isfData = Array((isfData + uamG).sorted { $0.deviation < $1.deviation }.prefix((isfData.count + uamG.count) / 2))
++            }
++        }
++        if 4 * basalData.count + isfData.count < csfData.count && isfData.count < 10 {
++            isfData += csfData
++            csfData = []
++        }
++        return Prep(crData: crData, csf: csfData, isf: isfData, basal: basalData)
++    }
++
++    static func tune(_ prep: Prep, prev: MonLoopPumpProfile, pump: MonLoopPumpProfile, hour: (Date) -> Int) -> MonLoopPumpProfile {
++        var isf = prev.isf, cr = prev.cr, csf = isf / cr
++        let pumpCSF = pump.isf / pump.cr
++        var crCarbs = 0.0, crIns = 0.0
++        for c in prep.crData {
++            let total = c.initialIOB + c.insulin + (c.endBG - c.initialBG) / isf
++            if total > 0 { crCarbs += c.carbs; crIns += total }
++        }
++        let roundedIns = rnd(crIns, 1000)
++        let totalCR = roundedIns > 0 ? rnd(crCarbs / roundedIns, 1000) : 0
++
++        let old = prev.basal.map { rnd($0, 1000) }
++        var nb = old
++        for h in 0..<24 {
++            let dev = rnd(prep.basal.filter { hour($0.t) == h }.reduce(0) { $0 + $1.deviation }, 1000)
++            let need = rnd(0.2 * dev / isf, 100)
++            let hs = [-3, -2, -1].map { (h + $0 + 24) % 24 }
++            if need > 0 {
++                for k in hs { nb[k] = rnd(nb[k] + need / 3, 1000) }
++            } else if need < 0 {
++                let three = hs.reduce(0) { $0 + nb[$1] }
++                guard three > 0 else { continue }
++                let ratio = 1 + need / three
++                for k in hs { nb[k] = rnd(nb[k] * ratio, 1000) }
++            }
++        }
++        for h in 0..<24 {
++            nb[h] = rnd(min(pump.basal[h] * maxRatio, max(pump.basal[h] * minRatio, nb[h])), 1000)
++        }
++        var lastAdj = 0
++        for h in 0..<24 {
++            if old[h] == nb[h] {
++                var next = 23
++                for n in h..<24 where old[n] != nb[n] { next = n; break }
++                nb[h] = rnd(0.8 * old[h] + 0.1 * nb[lastAdj] + 0.1 * nb[next], 1000)
++            } else {
++                lastAdj = h
++            }
++        }
++
++        var dev = 0.0, mealCarbs = 0.0, totalCarbs = 0.0, totalDev = 0.0
++        for x in prep.csf {
++            if x.mealAbsorption == "start" {
++                dev = 0
++                mealCarbs = x.mealCarbs
++            } else if x.mealAbsorption == "end" {
++                dev += x.deviation
++                totalCarbs += mealCarbs
++                totalDev += dev
++            } else {
++                dev += max(0, x.deviation)
++                mealCarbs = max(mealCarbs, x.mealCarbs)
++            }
++        }
++        if totalCarbs == 0 { totalCarbs += mealCarbs }
++        if totalDev == 0 { totalDev += dev }
++        let fullCSF = totalCarbs > 0 ? rnd(totalDev / totalCarbs, 100) : csf
++        csf = rnd(min(pumpCSF * maxRatio, max(pumpCSF * minRatio, 0.8 * csf + 0.2 * fullCSF)), 1000)
++
++        let maxCR = min(150, pump.cr * maxRatio), minCR = max(3, pump.cr * minRatio)
++        let fullCR = min(maxCR, max(minCR, totalCR != 0 ? totalCR : cr))
++        cr = rnd(min(maxCR, max(minCR, 0.8 * cr + 0.2 * fullCR)), 1000)
++
++        let ratios = prep.isf.filter { $0.bgi != 0 }.map { 1 + $0.deviation / $0.bgi }.sorted()
++        var fullISF = ratios.count < 10 ? isf : isf * rnd(percentile(ratios, 0.5), 1000)
++        fullISF = rnd(fullISF, 1000)
++        let maxISF = pump.isf / minRatio, minISF = pump.isf / maxRatio
++        let adj = min(maxISF, max(minISF, fullISF < 0 ? isf : fullISF))
++        isf = rnd(min(maxISF, max(minISF, 0.8 * isf + 0.2 * adj)), 1000)
++
++        var out = prev
++        out.basal = nb
++        out.isf = isf
++        out.cr = cr
++        return out
++    }
++
++    /// Doses nettes (livré moins basale programmée) découpées en tranches de 5 minutes.
++    static func netDoses(_ doses: [DoseEntry]) -> [NetDose] {
++        var net: [NetDose] = []
++        func spread(start: Date, end: Date, unitsPerHour: Double) {
++            var t = start
++            while t < end {
++                let e = min(t.addingTimeInterval(step), end)
++                net.append(NetDose(t: t, u: unitsPerHour * e.timeIntervalSince(t) / 3600))
++                t = e
++            }
++        }
++        for d in doses {
++            switch d.type {
++            case .basal:
++                continue
++            case .bolus:
++                let units = d.deliveredUnits ?? d.programmedUnits
++                let duration = d.endDate.timeIntervalSince(d.startDate)
++                if duration <= step {
++                    net.append(NetDose(t: d.startDate, u: units))
++                } else {
++                    spread(start: d.startDate, end: d.endDate, unitsPerHour: units / (duration / 3600))
++                }
++            case .tempBasal, .suspend, .resume:
++                spread(start: d.startDate, end: d.endDate, unitsPerHour: d.netBasalUnitsPerHour)
++            }
++        }
++        return net.sorted { $0.t < $1.t }
++    }
++
++    static func run(_ input: MonLoopAutotuneInput, calendar: Calendar = .current, days dayCount: Int = 7) -> MonLoopAutotuneResult {
++        let s = input.settings
++        guard let basalSchedule = s.basalRateSchedule,
++              let isfSchedule = s.insulinSensitivitySchedule,
++              let crSchedule = s.carbRatioSchedule else {
++            return MonLoopAutotuneResult(status: .missingSettings)
++        }
++        let ref = calendar.startOfDay(for: input.now)
++        func hourly(_ f: (Date) -> Double) -> [Double] {
++            (0..<24).map { f(ref.addingTimeInterval(Double($0) * 3600 + 1800)) }
++        }
++        let mgdl = HKUnit.milligramsPerDeciliter
++        let basal = hourly { basalSchedule.value(at: $0) }
++        let isfs = hourly { HKQuantity(unit: isfSchedule.unit, doubleValue: isfSchedule.value(at: $0)).doubleValue(for: mgdl) }
++        let crs = hourly { crSchedule.value(at: $0) }
++        var result = MonLoopAutotuneResult(status: .missingSettings)
++        result.isfUnit = isfSchedule.unit
++        result.isfVaries = Set(isfSchedule.items.map { $0.value }).count > 1
++        result.crVaries = Set(crSchedule.items.map { $0.value }).count > 1
++        // Autotune refuse une basale nulle : pas de suggestion dans ce cas.
++        guard basal.allSatisfy({ $0 > 0 }), isfs.allSatisfy({ $0 > 0 }), crs.allSatisfy({ $0 > 0 }) else { return result }
++        let model = s.defaultRapidActingModel ?? .rapidActingAdult
++        let pump = MonLoopPumpProfile(basal: basal, isf: isfs.reduce(0, +) / 24, cr: crs.reduce(0, +) / 24,
++                                      dia: model.actionDuration / 3600, peak: model.peakActivity / 60)
++        result.pump = pump
++
++        let hour: (Date) -> Int = { calendar.component(.hour, from: $0) }
++        let glucose = input.glucose.sorted { $0.date < $1.date }
++        let carbs = input.carbs.map { Carb(t: $0.date, g: $0.grams) }
++        let net = netDoses(input.doses)
++        var prev = pump
++        for back in stride(from: dayCount, through: 1, by: -1) {
++            guard let start = calendar.date(byAdding: .day, value: -back, to: ref) else { continue }
++            result.analyzedDays += 1
++            let end = start.addingTimeInterval(288 * step)
++            var points: [GlucosePoint] = []
++            var missing = 0
++            var j = 0
++            for i in 0..<288 {
++                let t = start.addingTimeInterval(Double(i) * step)
++                while j < glucose.count && glucose[j].date < t.addingTimeInterval(-150) { j += 1 }
++                var best: Double?
++                var bestDistance = Double.infinity
++                var k = j
++                while k < glucose.count && glucose[k].date <= t.addingTimeInterval(150) {
++                    let distance = abs(glucose[k].date.timeIntervalSince(t))
++                    if distance < bestDistance { best = glucose[k].mgdl; bestDistance = distance }
++                    k += 1
++                }
++                if let b = best, b >= 39 { points.append(GlucosePoint(t: t, bg: b)) } else { missing += 1 }
++            }
++            // Jour exclu : plus de 10 % de lectures manquantes, ou aucune donnée de pompe.
++            let hasPumpData = input.doses.contains { $0.startDate < end && $0.endDate > start }
++            if Double(missing) > 288 * 0.1 || !hasPumpData {
++                result.excludedDays += 1
++                continue
++            }
++            let dayDoses = net.filter { $0.t > start.addingTimeInterval(-pump.dia * 3600) && $0.t < end }
++            let dayCarbs = carbs.filter { $0.t >= start && $0.t < end }
++            let prep = categorize(glucose: points, doses: dayDoses, carbs: dayCarbs, pump: pump, prev: prev, hour: hour)
++            prev = tune(prep, prev: prev, pump: pump, hour: hour)
++            result.usedDays += 1
++        }
++        if result.usedDays < minimumDays {
++            result.status = .insufficient
++            return result
++        }
++        result.status = .ok
++        result.tuned = prev
++        return result
++    }
++}
++
++struct MonLoopAutotuneView: View {
++    @State private var result: MonLoopAutotuneResult?
++    @State private var errorText: String?
++    @State private var loading = false
++
++    var body: some View {
++        List {
++            Section(footer: Text("Méthode Autotune d'OpenAPS (licence MIT), recalculée jour par jour sur les 7 derniers jours complets à partir des réglages actuels. Basale et ratio restent entre 70 % et 120 % du réglage actuel (la sensibilité suit les limites inverses d'Autotune). Rien n'est appliqué : à revoir avec l'équipe de diabétologie.")) {
++                if loading { ProgressView("Analyse en cours…") }
++                if let errorText { Text(errorText).foregroundColor(.red) }
++            }
++            if let result { content(result) }
++        }
++        .navigationTitle("Suggestions Autotune")
++        .task { await load() }
++    }
++
++    @ViewBuilder
++    private func content(_ r: MonLoopAutotuneResult) -> some View {
++        switch r.status {
++        case .missingSettings:
++            Section {
++                Text("Réglages incomplets (basale, sensibilité ou ratio), ou basale à 0 : aucune suggestion.")
++            }
++        case .insufficient:
++            Section {
++                Text("Pas assez de données complètes : \(r.usedDays) jour(s) utilisable(s) sur \(r.analyzedDays), il en faut \(MonLoopAutotune.minimumDays). Aucune suggestion.")
++            }
++        case .ok:
++            if let pump = r.pump, let tuned = r.tuned {
++                Section(header: Text("Données")) {
++                    Text("\(r.usedDays) jours analysés, \(r.excludedDays) exclu(s) (lectures manquantes ou pas de données de pompe).")
++                }
++                Section(header: Text(r.isfVaries ? "Sensibilité (moyenne sur 24 h)" : "Sensibilité")) {
++                    row(isfLabel, current: isfDisplay(pump.isf), suggested: isfDisplay(tuned.isf),
++                        atLimit: tuned.isf <= pump.isf / MonLoopAutotune.maxRatio + 0.01 || tuned.isf >= pump.isf / MonLoopAutotune.minRatio - 0.01)
++                }
++                Section(header: Text(r.crVaries ? "Ratio de glucides (moyenne sur 24 h)" : "Ratio de glucides")) {
++                    row("g par unité", current: pump.cr, suggested: tuned.cr,
++                        atLimit: tuned.cr <= max(3, pump.cr * MonLoopAutotune.minRatio) + 0.001 || tuned.cr >= min(150, pump.cr * MonLoopAutotune.maxRatio) - 0.001)
++                }
++                Section(header: Text("Basale par heure (U/h)"), footer: Text("Seuls les écarts d'au moins 5 % sont listés. Comme dans l'original, un écart observé à une heure modifie la basale des 3 heures précédentes.")) {
++                    let hours = (0..<24).filter { abs(tuned.basal[$0] / pump.basal[$0] - 1) >= 0.05 }
++                    if hours.isEmpty {
++                        Text("Aucun écart d'au moins 5 %.")
++                    }
++                    ForEach(hours, id: \.self) { h in
++                        row(String(format: "%02d h – %02d h", h, (h + 1) % 24), current: pump.basal[h], suggested: tuned.basal[h],
++                            atLimit: tuned.basal[h] <= pump.basal[h] * MonLoopAutotune.minRatio + 0.001 || tuned.basal[h] >= pump.basal[h] * MonLoopAutotune.maxRatio - 0.001)
++                    }
++                }
++                Section {
++                    Text("Ces valeurs ne sont jamais envoyées à la pompe. Pour changer un réglage, passe par Réglages thérapeutiques après en avoir parlé avec l'équipe de diabétologie.")
++                        .font(.footnote)
++                        .foregroundColor(.secondary)
++                }
++            }
++        }
++    }
++
++    private var isfLabel: String {
++        (result?.isfUnit ?? .milligramsPerDeciliter) == .millimolesPerLiter ? "mmol/L par unité" : "mg/dL par unité"
++    }
++
++    private func isfDisplay(_ mgdl: Double) -> Double {
++        HKQuantity(unit: .milligramsPerDeciliter, doubleValue: mgdl).doubleValue(for: result?.isfUnit ?? .milligramsPerDeciliter)
++    }
++
++    private func row(_ label: String, current: Double, suggested: Double, atLimit: Bool) -> some View {
++        let pct = Int(((suggested / current - 1) * 100).rounded())
++        return HStack {
++            VStack(alignment: .leading) {
++                Text(label)
++                if atLimit {
++                    Text("limite atteinte").font(.caption).foregroundColor(.orange)
++                }
++            }
++            Spacer()
++            VStack(alignment: .trailing) {
++                Text("Actuel : \(current.formatted(.number.precision(.fractionLength(0...2))))")
++                    .font(.caption)
++                    .foregroundColor(.secondary)
++                Text("Suggestion : \(suggested.formatted(.number.precision(.fractionLength(0...2)))) (\(pct >= 0 ? "+" : "")\(pct) %)")
++                    .bold()
++            }
++        }
++    }
++
++    @MainActor
++    private func load() async {
++        guard result == nil, !loading else { return }
++        guard let loader = MonLoopAutotuneSource.load else {
++            errorText = MonLoopAutotuneError.unavailable.errorDescription
++            return
++        }
++        loading = true
++        defer { loading = false }
++        do {
++            let input = try await loader()
++            result = await Task.detached(priority: .userInitiated) { MonLoopAutotune.run(input) }.value
++        } catch {
++            errorText = "Lecture des données impossible : \(error.localizedDescription)"
++        }
++    }
++}
