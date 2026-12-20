@@ -1,0 +1,703 @@
+diff --git a/Loop/Loop/View Models/CarbEntryViewModel.swift b/Loop/Loop/View Models/CarbEntryViewModel.swift
+index 37dedee32..af3bfa189 100644
+--- a/Loop/Loop/View Models/CarbEntryViewModel.swift	
++++ b/Loop/Loop/View Models/CarbEntryViewModel.swift	
+@@ -69,6 +69,7 @@ final class CarbEntryViewModel: ObservableObject {
+     @Published var selectedDefaultAbsorptionTimeEmoji: String = ""
+     @Published var usesCustomFoodType = false
+     @Published var absorptionTimeWasEdited = false // if true, selecting an emoji will not alter the absorption time
++    private var monloopSkipNextFavoriteReset = false // MonLoop : un repas composé remplace la sélection sans remettre la quantité à zéro
+     private var absorptionEditIsProgrammatic = false // needed for when absorption time is changed due to favorite food selection, so that absorptionTimeWasEdited does not get set to true
+ 
+     @Published var absorptionTime: TimeInterval
+@@ -238,6 +239,10 @@ final class CarbEntryViewModel: ObservableObject {
+     }
+ 
+     private func favoriteFoodSelected(at index: Int) {
++        if index == -1 && monloopSkipNextFavoriteReset {
++            monloopSkipNextFavoriteReset = false
++            return
++        }
+         self.absorptionEditIsProgrammatic = true
+         if index == -1 {
+             self.carbsQuantity = 0
+@@ -256,6 +261,20 @@ final class CarbEntryViewModel: ObservableObject {
+         }
+     }
+     
++    /// MonLoop : remplit l'entrée avec un repas composé. L'utilisateur vérifie puis continue comme d'habitude.
++    func monloopApplyMeal(carbs: Double, foodType: String, absorptionTime: TimeInterval) {
++        if selectedFavoriteFoodIndex != -1 {
++            monloopSkipNextFavoriteReset = true
++            selectedFavoriteFoodIndex = -1
++        }
++        absorptionEditIsProgrammatic = true
++        carbsQuantity = carbs
++        self.foodType = foodType
++        self.absorptionTime = absorptionTime
++        absorptionTimeWasEdited = true
++        usesCustomFoodType = true
++    }
++
+     // MARK: - Utility
+     func restoreUserActivityState(_ activity: NSUserActivity) {
+         if let entry = activity.newCarbEntry {
+diff --git a/Loop/Loop/Views/CarbEntryView.swift b/Loop/Loop/Views/CarbEntryView.swift
+index 5831836fd..4ce813a93 100644
+--- a/Loop/Loop/Views/CarbEntryView.swift
++++ b/Loop/Loop/Views/CarbEntryView.swift
+@@ -6,7 +6,9 @@
+ //  Copyright © 2023 LoopKit Authors. All rights reserved.
+ //
+ 
++import Security
+ import SwiftUI
++import UIKit
+ import LoopKit
+ import LoopKitUI
+ import HealthKit
+@@ -21,6 +23,11 @@ struct CarbEntryView: View, HorizontalSizeClassOverride {
+     
+     @State private var showHowAbsorptionTimeWorks = false
+     @State private var showAddFavoriteFood = false
++    @State private var showMealPhoto = false
++    @State private var favoriteCategory: MonLoopFoodCategory = .all
++    @State private var favoritePortion: Double = 1
++    @State private var showComposeMeal = false
++    @State private var monloopRefresh = 0 // force l'affichage après un changement rangé dans UserDefaults
+     
+     private let isNewEntry: Bool
+ 
+@@ -70,6 +77,10 @@ struct CarbEntryView: View, HorizontalSizeClassOverride {
+ 
+                 mainCard
+                     .padding(.top, 8)
++
++                if isNewEntry {
++                    mealPhotoButton
++                }
+                 
+                 continueActionButton
+                 
+@@ -93,6 +104,23 @@ struct CarbEntryView: View, HorizontalSizeClassOverride {
+         .sheet(isPresented: $showHowAbsorptionTimeWorks) {
+             HowAbsorptionTimeWorksView()
+         }
++        .sheet(isPresented: $showMealPhoto) {
++            MealPhotoEstimateView { grams in
++                // MonLoop : la suggestion remplit seulement le champ, l'utilisateur la vérifie et continue lui-même.
++                viewModel.carbsQuantity = grams
++                expandedRow = .amountConsumed
++            }
++        }
++    }
++
++    private var mealPhotoButton: some View {
++        Button(action: { showMealPhoto = true }) {
++            Label("Estimer avec une photo du repas", systemImage: "camera")
++                .frame(maxWidth: .infinity)
++        }
++        .buttonStyle(.bordered)
++        .padding(.horizontal)
++        .padding(.top, 8)
+     }
+     
+     private var mainCard: some View {
+@@ -215,43 +243,106 @@ extension CarbEntryView {
+                 .font(.footnote)
+                 .foregroundColor(.secondary)
+                 .padding(.horizontal, 26)
+-            
++
+             VStack(spacing: 10) {
+-                if !viewModel.favoriteFoods.isEmpty {
+-                    VStack {
+-                        HStack {
+-                            Text("Choose Favorite:", comment: "The label for the row where you choose saved Favorite Food")
+-                            
+-                            let selectedFavorite = favoritedFoodTextFromIndex(viewModel.selectedFavoriteFoodIndex)
+-                            Text(selectedFavorite)
+-                                .minimumScaleFactor(0.8)
+-                                .frame(maxWidth: .infinity, alignment: .trailing)
++                // MonLoop : onglets par catégorie, lignes entières cliquables, portions et repas composés.
++                let _ = monloopRefresh
++                ScrollView(.horizontal, showsIndicators: false) {
++                    HStack(spacing: 8) {
++                        ForEach(MonLoopFoodCategory.allCases, id: \.self) { category in
++                            Button(action: { favoriteCategory = category }) {
++                                Text(category.title)
++                                    .font(.subheadline)
++                                    .padding(.horizontal, 12)
++                                    .padding(.vertical, 6)
++                                    .background(Capsule().fill(favoriteCategory == category ? Color.accentColor : Color(.systemGray5)))
++                                    .foregroundColor(favoriteCategory == category ? .white : .primary)
++                            }
++                            .buttonStyle(.plain)
+                         }
+-                        
+-                        if expandedRow == .favoriteFoodSelection {
+-                            Picker(String(""), selection: $viewModel.selectedFavoriteFoodIndex) {
+-                                ForEach(-1..<viewModel.favoriteFoods.count, id: \.self) { index in
+-                                    Text(favoritedFoodTextFromIndex(index))
+-                                        .tag(index)
+-                                }
++                    }
++                }
++
++                if favoriteCategory == .meals {
++                    let meals = MonLoopMealStore.meals
++                    if meals.isEmpty {
++                        Text("Aucun repas composé. Touche « Composer un repas ».")
++                            .font(.footnote)
++                            .foregroundColor(.secondary)
++                    }
++                    ForEach(meals) { meal in
++                        let total = meal.totalCarbs(in: viewModel.favoriteFoods)
++                        Button(action: { applyComposedMeal(meal) }) {
++                            HStack {
++                                Text(meal.emoji + " " + meal.name)
++                                Spacer()
++                                Text(total.map { "\(formatGrams($0)) g" } ?? "incomplet")
++                                    .foregroundColor(.secondary)
+                             }
+-                            .pickerStyle(.wheel)
++                            .frame(maxWidth: .infinity, minHeight: 36)
++                            .contentShape(Rectangle())
+                         }
++                        .buttonStyle(.plain)
++                        .disabled(total == nil)
++                        .contextMenu {
++                            Button(role: .destructive, action: { MonLoopMealStore.remove(meal.id); monloopRefresh += 1 }) {
++                                Text("Supprimer ce repas")
++                            }
++                        }
++                    }
++                } else {
++                    let indices = viewModel.favoriteFoods.indices.filter { favoriteCategory.contains(viewModel.favoriteFoods[$0]) }
++                    if indices.isEmpty {
++                        Text("Aucun favori dans cette catégorie. Garde un aliment appuyé pour changer sa catégorie.")
++                            .font(.footnote)
++                            .foregroundColor(.secondary)
+                     }
+-                    .onTapGesture {
+-                        withAnimation {
+-                            if expandedRow == .favoriteFoodSelection {
+-                                expandedRow = nil
++                    ForEach(indices, id: \.self) { index in
++                        let food = viewModel.favoriteFoods[index]
++                        Button(action: { selectFavorite(index) }) {
++                            HStack {
++                                Text(food.foodType + " " + food.name)
++                                Spacer()
++                                Text("\(formatGrams(food.carbsQuantity.doubleValue(for: .gram()))) g")
++                                    .foregroundColor(.secondary)
++                                if viewModel.selectedFavoriteFoodIndex == index {
++                                    Image(systemName: "checkmark").foregroundColor(.accentColor)
++                                }
+                             }
+-                            else {
+-                                expandedRow = .favoriteFoodSelection
++                            .frame(maxWidth: .infinity, minHeight: 36)
++                            .contentShape(Rectangle())
++                        }
++                        .buttonStyle(.plain)
++                        .contextMenu {
++                            ForEach(MonLoopFoodCategory.assignable, id: \.self) { category in
++                                Button(action: { MonLoopFoodCategory.assign(category, to: food.id); monloopRefresh += 1 }) {
++                                    Text("Catégorie : " + category.title)
++                                }
+                             }
+                         }
+                     }
+-                    
++                }
++
++                if viewModel.selectedFavoriteFoodIndex >= 0, viewModel.selectedFavoriteFoodIndex < viewModel.favoriteFoods.count {
+                     CardSectionDivider()
++                    Picker("Portion", selection: Binding(get: { favoritePortion }, set: { setPortion($0) })) {
++                        ForEach(MonLoopPortion.choices, id: \.self) { portion in
++                            Text(MonLoopPortion.label(portion)).tag(portion)
++                        }
++                    }
++                    .pickerStyle(.segmented)
+                 }
+-                
++
++                CardSectionDivider()
++
++                Button(action: { showComposeMeal = true }) {
++                    Text("Composer un repas")
++                        .frame(maxWidth: .infinity)
++                }
++                .disabled(viewModel.favoriteFoods.isEmpty)
++
++                CardSectionDivider()
++
+                 Button(action: saveAsFavoriteFood) {
+                     Text("Save as favorite food", comment: "Button label for saving current carb entry as a new Favorite Food")
+                         .frame(maxWidth: .infinity)
+@@ -262,9 +353,46 @@ extension CarbEntryView {
+             .padding(.horizontal)
+             .background(CardBackground())
+             .padding(.horizontal)
++            .sheet(isPresented: $showComposeMeal) {
++                MonLoopComposeMealView(foods: viewModel.favoriteFoods) { carbs, emoji, absorption in
++                    viewModel.monloopApplyMeal(carbs: carbs, foodType: emoji, absorptionTime: absorption)
++                    expandedRow = .amountConsumed
++                } onSave: {
++                    favoriteCategory = .meals
++                    monloopRefresh += 1
++                }
++            }
+         }
+     }
+-    
++
++    private func selectFavorite(_ index: Int) {
++        favoritePortion = 1
++        if viewModel.selectedFavoriteFoodIndex == index {
++            viewModel.selectedFavoriteFoodIndex = -1
++        } else {
++            viewModel.selectedFavoriteFoodIndex = index
++        }
++    }
++
++    private func setPortion(_ portion: Double) {
++        let index = viewModel.selectedFavoriteFoodIndex
++        guard index >= 0, index < viewModel.favoriteFoods.count else { return }
++        favoritePortion = portion
++        let base = viewModel.favoriteFoods[index].carbsQuantity.doubleValue(for: .gram())
++        viewModel.carbsQuantity = (base * portion).rounded()
++    }
++
++    private func applyComposedMeal(_ meal: MonLoopComposedMeal) {
++        guard let total = meal.totalCarbs(in: viewModel.favoriteFoods) else { return }
++        favoritePortion = 1
++        viewModel.monloopApplyMeal(carbs: total.rounded(), foodType: meal.emoji, absorptionTime: meal.absorptionTime(in: viewModel.favoriteFoods))
++        expandedRow = .amountConsumed
++    }
++
++    private func formatGrams(_ value: Double) -> String {
++        value.rounded() == value ? String(Int(value)) : String(format: "%.1f", value)
++    }
++
+     private func favoritedFoodTextFromIndex(_ index: Int) -> String {
+         if index == -1 {
+             return String(localized: "None", comment: "Indicates no favorite food is selected")
+@@ -317,3 +445,416 @@ extension CarbEntryView {
+         case amountConsumed, time, foodType, absorptionTime, favoriteFoodSelection
+     }
+ }
++
++
++// MARK: - MonLoop : photo du repas
++//
++// La photo est envoyée à l'API Claude d'Anthropic avec la clé de l'utilisateur (gardée dans le trousseau).
++// Le résultat est une suggestion avec une marge : rien n'est enregistré ni envoyé à la pompe sans
++// que l'utilisateur corrige au besoin et confirme dans l'écran habituel.
++
++struct MealPhotoEstimate: Decodable {
++    struct Item: Decodable {
++        let name: String
++        let portion: String
++        let carbs_g: Double
++    }
++    let items: [Item]
++    let total_carbs_g: Double
++    let low_g: Double
++    let high_g: Double
++    let confidence: String
++    let notes: String
++
++    /// Refuse une réponse incohérente plutôt que d'afficher un chiffre douteux.
++    var isConsistent: Bool {
++        let values = [total_carbs_g, low_g, high_g] + items.map(\.carbs_g)
++        guard values.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 400 }) else { return false }
++        return low_g <= total_carbs_g && total_carbs_g <= high_g
++    }
++}
++
++enum MealPhotoKeychain {
++    private static let service = "monloop.mealphoto"
++    private static let account = "anthropic-api-key"
++
++    static func read() -> String? {
++        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
++                                    kSecAttrService as String: service,
++                                    kSecAttrAccount as String: account,
++                                    kSecReturnData as String: true,
++                                    kSecMatchLimit as String: kSecMatchLimitOne]
++        var result: AnyObject?
++        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
++              let data = result as? Data else { return nil }
++        return String(data: data, encoding: .utf8)
++    }
++
++    static func save(_ key: String) {
++        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
++                                   kSecAttrService as String: service,
++                                   kSecAttrAccount as String: account]
++        SecItemDelete(base as CFDictionary)
++        var item = base
++        item[kSecValueData as String] = Data(key.utf8)
++        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
++        SecItemAdd(item as CFDictionary, nil)
++    }
++}
++
++enum MealPhotoError: LocalizedError {
++    case badImage, http(Int), refused, unreadable
++    var errorDescription: String? {
++        switch self {
++        case .badImage: return "La photo n'a pas pu être préparée."
++        case .http(let code): return "Le service a répondu avec l'erreur \(code). Vérifie ta clé et ta connexion."
++        case .refused: return "Le service a refusé d'analyser cette photo."
++        case .unreadable: return "L'estimation reçue n'est pas fiable. Entre les glucides toi-même."
++        }
++    }
++}
++
++enum MealPhotoEstimator {
++    static let model = "claude-opus-5-5"
++
++    static func estimate(image: UIImage, apiKey: String) async throws -> MealPhotoEstimate {
++        guard let jpeg = resized(image, maxSide: 1568).jpegData(compressionQuality: 0.7) else { throw MealPhotoError.badImage }
++        let schema: [String: Any] = [
++            "type": "object",
++            "properties": [
++                "items": ["type": "array", "items": [
++                    "type": "object",
++                    "properties": ["name": ["type": "string"], "portion": ["type": "string"], "carbs_g": ["type": "number"]],
++                    "required": ["name", "portion", "carbs_g"], "additionalProperties": false]],
++                "total_carbs_g": ["type": "number"],
++                "low_g": ["type": "number"],
++                "high_g": ["type": "number"],
++                "confidence": ["type": "string", "enum": ["faible", "moyenne", "élevée"]],
++                "notes": ["type": "string"]
++            ],
++            "required": ["items", "total_carbs_g", "low_g", "high_g", "confidence", "notes"],
++            "additionalProperties": false
++        ]
++        let prompt = """
++        Estime les glucides (en grammes) du repas sur la photo. Nomme chaque aliment visible avec sa portion estimée \
++        et ses glucides. Donne un total, puis une fourchette basse et haute réaliste qui reflète l'incertitude de la photo \
++        (portion, ingrédients cachés, sauces). Si un aliment est incertain, élargis la fourchette et dis-le dans les notes. \
++        Réponds en français. Ne donne aucun conseil d'insuline ni de dose.
++        """
++        let body: [String: Any] = [
++            "model": model,
++            "max_tokens": 16000,
++            "fallbacks": "default",
++            "output_config": ["effort": "medium", "format": ["type": "json_schema", "schema": schema]],
++            "messages": [["role": "user", "content": [
++                ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()]],
++                ["type": "text", "text": prompt]
++            ]]]
++        ]
++        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
++        request.httpMethod = "POST"
++        request.timeoutInterval = 120
++        request.setValue("application/json", forHTTPHeaderField: "content-type")
++        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
++        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
++        request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
++        request.httpBody = try JSONSerialization.data(withJSONObject: body)
++
++        let (data, response) = try await URLSession.shared.data(for: request)
++        if let http = response as? HTTPURLResponse, http.statusCode != 200 { throw MealPhotoError.http(http.statusCode) }
++        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw MealPhotoError.unreadable }
++        if (json["stop_reason"] as? String) == "refusal" { throw MealPhotoError.refused }
++        guard (json["stop_reason"] as? String) == "end_turn",
++              let content = json["content"] as? [[String: Any]],
++              let text = content.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String,
++              let estimate = try? JSONDecoder().decode(MealPhotoEstimate.self, from: Data(text.utf8)),
++              estimate.isConsistent else { throw MealPhotoError.unreadable }
++        return estimate
++    }
++
++    private static func resized(_ image: UIImage, maxSide: CGFloat) -> UIImage {
++        let side = max(image.size.width, image.size.height)
++        guard side > maxSide else { return image }
++        let scale = maxSide / side
++        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
++        return UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
++    }
++}
++
++private struct MealPhotoPicker: UIViewControllerRepresentable {
++    let source: UIImagePickerController.SourceType
++    let onPick: (UIImage?) -> Void
++
++    func makeUIViewController(context: Context) -> UIImagePickerController {
++        let picker = UIImagePickerController()
++        picker.sourceType = source
++        picker.delegate = context.coordinator
++        return picker
++    }
++    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
++    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
++
++    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
++        let onPick: (UIImage?) -> Void
++        init(onPick: @escaping (UIImage?) -> Void) { self.onPick = onPick }
++        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
++            onPick(info[.originalImage] as? UIImage)
++        }
++        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { onPick(nil) }
++    }
++}
++
++struct MealPhotoEstimateView: View {
++    @Environment(\.presentationMode) private var presentationMode
++    let onUse: (Double) -> Void
++
++    @State private var apiKey = MealPhotoKeychain.read() ?? ""
++    @State private var pickerSource: UIImagePickerController.SourceType?
++    @State private var image: UIImage?
++    @State private var estimate: MealPhotoEstimate?
++    @State private var errorText: String?
++    @State private var isWorking = false
++
++    var body: some View {
++        NavigationView {
++            Form {
++                if MealPhotoKeychain.read() == nil {
++                    Section(header: Text("Clé API Anthropic"), footer: Text("Gardée seulement dans le trousseau de cet iPhone. Chaque photo est envoyée à Anthropic pour l'analyse, avec un petit coût.")) {
++                        SecureField("sk-ant-…", text: $apiKey)
++                        Button("Enregistrer la clé") { MealPhotoKeychain.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)) }
++                            .disabled(apiKey.isEmpty)
++                    }
++                }
++                Section {
++                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
++                        Button("Prendre une photo") { pickerSource = .camera }
++                    }
++                    Button("Choisir dans Photos") { pickerSource = .photoLibrary }
++                    if let image {
++                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 220)
++                    }
++                    if isWorking { ProgressView("Analyse en cours…") }
++                    if let errorText { Text(errorText).foregroundColor(.red) }
++                }
++                if let estimate {
++                    Section(header: Text("Suggestion à vérifier"), footer: Text("Une photo peut se tromper beaucoup (portion, sauces, ingrédients cachés). Corrige le chiffre au besoin avant de continuer.")) {
++                        ForEach(Array(estimate.items.enumerated()), id: \.offset) { _, item in
++                            HStack {
++                                VStack(alignment: .leading) {
++                                    Text(item.name)
++                                    Text(item.portion).font(.caption).foregroundColor(.secondary)
++                                }
++                                Spacer()
++                                Text("\(Int(item.carbs_g.rounded())) g")
++                            }
++                        }
++                        Text("Total : \(Int(estimate.total_carbs_g.rounded())) g (entre \(Int(estimate.low_g.rounded())) et \(Int(estimate.high_g.rounded())) g)")
++                            .font(.headline)
++                        Text("Confiance : \(estimate.confidence)").foregroundColor(.secondary)
++                        if !estimate.notes.isEmpty { Text(estimate.notes).font(.footnote) }
++                        Button("Utiliser \(Int(estimate.total_carbs_g.rounded())) g et vérifier") {
++                            onUse(estimate.total_carbs_g.rounded())
++                            presentationMode.wrappedValue.dismiss()
++                        }
++                    }
++                }
++            }
++            .navigationBarTitle("Photo du repas", displayMode: .inline)
++            .navigationBarItems(leading: Button("Annuler") { presentationMode.wrappedValue.dismiss() })
++            .sheet(item: Binding(get: { pickerSource.map(PickerChoice.init) }, set: { pickerSource = $0?.source })) { choice in
++                MealPhotoPicker(source: choice.source) { picked in
++                    pickerSource = nil
++                    if let picked { analyze(picked) }
++                }
++            }
++        }
++    }
++
++    private struct PickerChoice: Identifiable {
++        let source: UIImagePickerController.SourceType
++        var id: Int { source.rawValue }
++    }
++
++    private func analyze(_ picked: UIImage) {
++        image = picked
++        estimate = nil
++        errorText = nil
++        guard let key = MealPhotoKeychain.read(), !key.isEmpty else {
++            errorText = "Enregistre d'abord ta clé API."
++            return
++        }
++        isWorking = true
++        Task { @MainActor in
++            defer { isWorking = false }
++            do {
++                estimate = try await MealPhotoEstimator.estimate(image: picked, apiKey: key)
++            } catch {
++                errorText = error.localizedDescription
++            }
++        }
++    }
++}
++
++
++// MARK: - MonLoop : catégories, portions et repas composés
++//
++// Rangés à part dans UserDefaults, sans changer le format des favoris de LoopKit.
++
++enum MonLoopFoodCategory: String, CaseIterable {
++    case all, fruits, meals, snacks, school, drinks, other
++
++    static let assignable: [MonLoopFoodCategory] = [.fruits, .snacks, .school, .drinks, .other]
++
++    var title: String {
++        switch self {
++        case .all: return "Tous"
++        case .fruits: return "Fruits"
++        case .meals: return "Repas composés"
++        case .snacks: return "Collations"
++        case .school: return "École"
++        case .drinks: return "Boissons"
++        case .other: return "Autres"
++        }
++    }
++
++    private static let key = "monloop.favoriteFoodCategories"
++    private static let defaults: [String: MonLoopFoodCategory] = [
++        "monloop.default.pomme": .fruits, "monloop.default.orange": .fruits, "monloop.default.banane": .fruits,
++        "monloop.default.pain": .snacks, "monloop.default.sandwich": .school, "monloop.default.pizza": .other,
++        "monloop.default.lait": .drinks, "monloop.default.lunch": .school,
++    ]
++
++    static func category(of foodID: String) -> MonLoopFoodCategory {
++        let saved = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
++        if let raw = saved[foodID], let category = MonLoopFoodCategory(rawValue: raw) { return category }
++        return defaults[foodID] ?? .other
++    }
++
++    static func assign(_ category: MonLoopFoodCategory, to foodID: String) {
++        var saved = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
++        saved[foodID] = category.rawValue
++        UserDefaults.standard.set(saved, forKey: key)
++    }
++
++    func contains(_ food: StoredFavoriteFood) -> Bool {
++        self == .all || MonLoopFoodCategory.category(of: food.id) == self
++    }
++}
++
++enum MonLoopPortion {
++    static let choices: [Double] = [0.5, 1, 1.5, 2]
++    static func label(_ portion: Double) -> String {
++        switch portion {
++        case 0.5: return "½"
++        case 1.5: return "1 ½"
++        default: return String(Int(portion))
++        }
++    }
++}
++
++struct MonLoopComposedMeal: Codable, Identifiable {
++    struct Part: Codable {
++        let foodID: String
++        let portion: Double
++    }
++    var id = UUID().uuidString
++    let name: String
++    let emoji: String
++    let parts: [Part]
++
++    /// Total des glucides, ou nil si un aliment du repas n'existe plus : pas de total sur des données incomplètes.
++    func totalCarbs(in foods: [StoredFavoriteFood]) -> Double? {
++        var total = 0.0
++        for part in parts {
++            guard let food = foods.first(where: { $0.id == part.foodID }) else { return nil }
++            total += food.carbsQuantity.doubleValue(for: .gram()) * part.portion
++        }
++        return total
++    }
++
++    func absorptionTime(in foods: [StoredFavoriteFood]) -> TimeInterval {
++        parts.compactMap { part in foods.first(where: { $0.id == part.foodID })?.absorptionTime }.max() ?? 3 * 60 * 60
++    }
++}
++
++enum MonLoopMealStore {
++    private static let key = "monloop.composedMeals"
++
++    static var meals: [MonLoopComposedMeal] {
++        guard let data = UserDefaults.standard.data(forKey: key) else {
++            return [MonLoopComposedMeal(id: "monloop.meal.ecole", name: "Lunch d'école complet", emoji: "🎒",
++                                        parts: [.init(foodID: "monloop.default.sandwich", portion: 1),
++                                                .init(foodID: "monloop.default.pomme", portion: 1),
++                                                .init(foodID: "monloop.default.lait", portion: 1)])]
++        }
++        return (try? JSONDecoder().decode([MonLoopComposedMeal].self, from: data)) ?? []
++    }
++
++    static func save(_ meals: [MonLoopComposedMeal]) {
++        if let data = try? JSONEncoder().encode(meals) { UserDefaults.standard.set(data, forKey: key) }
++    }
++
++    static func add(_ meal: MonLoopComposedMeal) { save(meals + [meal]) }
++    static func remove(_ id: String) { save(meals.filter { $0.id != id }) }
++}
++
++struct MonLoopComposeMealView: View {
++    @Environment(\.presentationMode) private var presentationMode
++    let foods: [StoredFavoriteFood]
++    let onUse: (Double, String, TimeInterval) -> Void
++    let onSave: () -> Void
++
++    @State private var portions: [String: Double] = [:]
++    @State private var name = ""
++
++    private var parts: [MonLoopComposedMeal.Part] {
++        foods.compactMap { food in
++            let portion = portions[food.id] ?? 0
++            return portion > 0 ? .init(foodID: food.id, portion: portion) : nil
++        }
++    }
++
++    private var draft: MonLoopComposedMeal {
++        MonLoopComposedMeal(name: name.isEmpty ? "Repas" : name, emoji: "🍽️", parts: parts)
++    }
++
++    var body: some View {
++        NavigationView {
++            Form {
++                Section(header: Text("Aliments"), footer: Text("Choisis la portion de chaque aliment. Le total se calcule tout seul.")) {
++                    ForEach(foods, id: \.id) { food in
++                        HStack {
++                            Text(food.foodType + " " + food.name)
++                            Spacer()
++                            Picker("", selection: Binding(get: { portions[food.id] ?? 0 }, set: { portions[food.id] = $0 })) {
++                                Text("0").tag(0.0)
++                                ForEach(MonLoopPortion.choices, id: \.self) { portion in
++                                    Text(MonLoopPortion.label(portion)).tag(portion)
++                                }
++                            }
++                            .pickerStyle(.menu)
++                        }
++                    }
++                }
++                Section {
++                    let total = draft.totalCarbs(in: foods) ?? 0
++                    Text("Total : \(Int(total.rounded())) g").font(.headline)
++                    TextField("Nom du repas (pour l'enregistrer)", text: $name)
++                    Button("Utiliser \(Int(total.rounded())) g et vérifier") {
++                        onUse(total.rounded(), draft.emoji, draft.absorptionTime(in: foods))
++                        presentationMode.wrappedValue.dismiss()
++                    }
++                    .disabled(parts.isEmpty)
++                    Button("Enregistrer ce repas") {
++                        MonLoopMealStore.add(draft)
++                        onSave()
++                        presentationMode.wrappedValue.dismiss()
++                    }
++                    .disabled(parts.isEmpty || name.trimmingCharacters(in: .whitespaces).isEmpty)
++                }
++            }
++            .navigationBarTitle("Composer un repas", displayMode: .inline)
++            .navigationBarItems(leading: Button("Annuler") { presentationMode.wrappedValue.dismiss() })
++        }
++    }
++}
